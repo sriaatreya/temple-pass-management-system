@@ -1,0 +1,50 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-gray-50 text-gray-900 antialiased;
+  }
+}
+
+/* Print styles */
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  
+  .print-only {
+    display: block !important;
+  }
+
+  body {
+    margin: 0;
+    padding: 0;
+  }
+}
+
+.print-only {
+  display: none;
+}
+
+/* Duty pass card - 4x6 inches */
+.duty-pass-card {
+  width: 4in;
+  height: 6in;
+  page-break-after: always;
+}
+
+/* Vehicle pass - A4/Legal */
+.vehicle-pass-page {
+  width: 8.5in;
+  min-height: 11in;
+  page-break-after: always;
+}
+
+/* Children tag */
+.children-tag {
+  width: 3in;
+  height: 2in;
+  page-break-inside: avoid;
+}
