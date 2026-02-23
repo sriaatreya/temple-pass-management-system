@@ -1,201 +1,130 @@
 import { Router, Response } from 'express';
 import QRCode from 'qrcode';
-import db from '../db/database';
+import { getPool } from '../db/db';
 import { AuthRequest, authenticate, requireAdminOrAbove } from '../middleware/auth';
 
 const router = Router();
 
-// Generate children tags (admin/super_admin) - batch generate
-router.post('/generate', authenticate, requireAdminOrAbove, async (req: AuthRequest, res: Response): Promise<void> => {
+// Generate tags (batch)
+router.post('/generate', authenticate, requireAdminOrAbove, async (req: AuthRequest, res: Response) => {
   const { from_number, to_number } = req.body;
   const start = from_number || 1;
   const end = to_number || 50000;
+  if (end - start > 5000) return res.status(400).json({ error: 'Maximum 5000 tags per batch' });
 
-  if (end - start > 5000) {
-    res.status(400).json({ error: 'Maximum 5000 tags per batch. Please generate in smaller batches.' });
-    return;
-  }
-
-  const insertStmt = db.prepare(
-    'INSERT OR IGNORE INTO children_tags (tag_number, qr_code_data) VALUES (?, ?)'
-  );
-
-  const generateBatch = db.transaction(async () => {
+  try {
+    const pool = getPool();
     let count = 0;
     for (let i = start; i <= end; i++) {
       const qrData = JSON.stringify({ type: 'children_tag', tag: i });
-      const qrCodeDataUrl = await QRCode.toDataURL(qrData, { width: 150, margin: 1 });
-      const result = insertStmt.run(i, qrCodeDataUrl);
-      if (result.changes > 0) count++;
+      const qrCode = await QRCode.toDataURL(qrData, { width: 150, margin: 1 });
+      try {
+        await pool.request().input('tag', i).input('qr', qrCode)
+          .query('INSERT INTO children_tags (tag_number,qr_code_data) VALUES (@tag,@qr)');
+        count++;
+      } catch { /* duplicate - skip */ }
     }
-    return count;
-  });
-
-  try {
-    const count = await generateBatch();
-    res.status(201).json({
-      message: `Generated ${count} children tags (${start} to ${end})`,
-      from: start,
-      to: end,
-      generated: count,
-    });
+    res.status(201).json({ message: `Generated ${count} children tags (${start} to ${end})`, from: start, to: end, generated: count });
   } catch (err) {
+    console.error(err);
     res.status(500).json({ error: 'Failed to generate tags' });
   }
 });
 
-// List children tags with pagination
-router.get('/', authenticate, (req: AuthRequest, res: Response): void => {
-  const { status, page = '1', limit = '50', from_tag, to_tag } = req.query;
-  const pageNum = parseInt(page as string, 10);
-  const limitNum = parseInt(limit as string, 10);
-  const offset = (pageNum - 1) * limitNum;
+// List tags
+router.get('/', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const pool = getPool();
+    const { status, page = '1', limit = '50', from_tag, to_tag } = req.query;
+    const pageNum = parseInt(page as string);
+    const limitNum = parseInt(limit as string);
+    const offset = (pageNum - 1) * limitNum;
 
-  let query = 'SELECT * FROM children_tags WHERE 1=1';
-  let countQuery = 'SELECT COUNT(*) as total FROM children_tags WHERE 1=1';
-  const params: any[] = [];
-  const countParams: any[] = [];
+    let where = 'WHERE 1=1';
+    const countReq = pool.request();
+    const dataReq = pool.request();
 
-  if (status) {
-    query += ' AND status = ?';
-    countQuery += ' AND status = ?';
-    params.push(status);
-    countParams.push(status);
+    if (status) { where += ' AND status=@status'; countReq.input('status', status); dataReq.input('status', status); }
+    if (from_tag) { where += ' AND tag_number>=@from'; countReq.input('from', from_tag); dataReq.input('from', from_tag); }
+    if (to_tag) { where += ' AND tag_number<=@to'; countReq.input('to', to_tag); dataReq.input('to', to_tag); }
+
+    const totalResult = await countReq.query(`SELECT COUNT(*) as total FROM children_tags ${where}`);
+    const total = totalResult.recordset[0].total;
+
+    dataReq.input('limit', limitNum).input('offset', offset);
+    const result = await dataReq.query(`SELECT * FROM children_tags ${where} ORDER BY tag_number OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY`);
+
+    res.json({ tags: result.recordset, pagination: { page: pageNum, limit: limitNum, total, pages: Math.ceil(total / limitNum) } });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to load tags' });
   }
-  if (from_tag) {
-    query += ' AND tag_number >= ?';
-    countQuery += ' AND tag_number >= ?';
-    params.push(from_tag);
-    countParams.push(from_tag);
-  }
-  if (to_tag) {
-    query += ' AND tag_number <= ?';
-    countQuery += ' AND tag_number <= ?';
-    params.push(to_tag);
-    countParams.push(to_tag);
-  }
-
-  const total = (db.prepare(countQuery).get(...countParams) as any).total;
-
-  query += ' ORDER BY tag_number ASC LIMIT ? OFFSET ?';
-  params.push(limitNum, offset);
-
-  const tags = db.prepare(query).all(...params);
-
-  res.json({
-    tags,
-    pagination: {
-      page: pageNum,
-      limit: limitNum,
-      total,
-      pages: Math.ceil(total / limitNum),
-    },
-  });
 });
 
-// Assign tag (scan QR at entry point)
-router.post('/:tagNumber/assign', authenticate, async (req: AuthRequest, res: Response): Promise<void> => {
+// Assign tag
+router.post('/:tagNumber/assign', authenticate, async (req: AuthRequest, res: Response) => {
   const { tagNumber } = req.params;
   const { child_name, father_name, mobile_number, state } = req.body;
+  if (!child_name || !father_name || !mobile_number) return res.status(400).json({ error: 'Child name, father name, and mobile number are required' });
 
-  if (!child_name || !father_name || !mobile_number) {
-    res.status(400).json({ error: 'Child name, father name, and mobile number are required' });
-    return;
+  try {
+    const pool = getPool();
+    const tag = await pool.request().input('tag', tagNumber).query('SELECT * FROM children_tags WHERE tag_number=@tag');
+    if (!tag.recordset.length) return res.status(404).json({ error: 'Tag not found' });
+    if (tag.recordset[0].status !== 'unassigned') return res.status(409).json({ error: 'Tag is already assigned' });
+
+    const qrData = JSON.stringify({ type: 'children_tag', tag: parseInt(tagNumber as string), child: child_name, father: father_name, mobile: mobile_number, state: state || '' });
+    const qrCode = await QRCode.toDataURL(qrData, { width: 150, margin: 1 });
+
+    await pool.request()
+      .input('child', child_name).input('father', father_name).input('mobile', mobile_number)
+      .input('state', state || null).input('qr', qrCode).input('tag', tagNumber)
+      .query("UPDATE children_tags SET child_name=@child, father_name=@father, mobile_number=@mobile, state=@state, qr_code_data=@qr, status='assigned', assigned_at=GETDATE() WHERE tag_number=@tag");
+
+    res.json({ message: 'Tag assigned successfully', tag_number: parseInt(tagNumber as string), child_name });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Assignment failed' });
   }
-
-  const tag = db.prepare('SELECT * FROM children_tags WHERE tag_number = ?').get(tagNumber) as any;
-  if (!tag) {
-    res.status(404).json({ error: 'Tag not found' });
-    return;
-  }
-
-  if (tag.status !== 'unassigned') {
-    res.status(409).json({ error: 'Tag is already assigned' });
-    return;
-  }
-
-  // Update QR with child data
-  const qrData = JSON.stringify({
-    type: 'children_tag',
-    tag: parseInt(tagNumber as string),
-    child: child_name,
-    father: father_name,
-    mobile: mobile_number,
-    state: state || '',
-  });
-  const qrCodeDataUrl = await QRCode.toDataURL(qrData, { width: 150, margin: 1 });
-
-  db.prepare(`
-    UPDATE children_tags 
-    SET child_name = ?, father_name = ?, mobile_number = ?, state = ?, 
-        qr_code_data = ?, status = 'assigned', assigned_at = CURRENT_TIMESTAMP
-    WHERE tag_number = ?
-  `).run(child_name, father_name, mobile_number, state || null, qrCodeDataUrl, tagNumber);
-
-  res.json({
-    message: 'Tag assigned successfully',
-    tag_number: parseInt(tagNumber as string),
-    child_name,
-  });
 });
 
-// Verify tag (scan QR at verification counter)
-router.post('/:tagNumber/verify', authenticate, (req: AuthRequest, res: Response): void => {
+// Verify tag
+router.post('/:tagNumber/verify', authenticate, async (req: AuthRequest, res: Response) => {
   const { tagNumber } = req.params;
+  try {
+    const pool = getPool();
+    const tag = await pool.request().input('tag', tagNumber).query('SELECT * FROM children_tags WHERE tag_number=@tag');
+    if (!tag.recordset.length) return res.status(404).json({ error: 'Tag not found' });
+    if (tag.recordset[0].status === 'unassigned') return res.status(400).json({ error: 'Tag has not been assigned yet' });
 
-  const tag = db.prepare('SELECT * FROM children_tags WHERE tag_number = ?').get(tagNumber) as any;
-  if (!tag) {
-    res.status(404).json({ error: 'Tag not found' });
-    return;
-  }
+    await pool.request().input('by', req.user?.id).input('tag', tagNumber)
+      .query("UPDATE children_tags SET status='verified', verified_at=GETDATE(), verified_by=@by WHERE tag_number=@tag");
 
-  if (tag.status === 'unassigned') {
-    res.status(400).json({ error: 'Tag has not been assigned yet' });
-    return;
-  }
-
-  db.prepare(`
-    UPDATE children_tags 
-    SET status = 'verified', verified_at = CURRENT_TIMESTAMP, verified_by = ?
-    WHERE tag_number = ?
-  `).run(req.user?.id, tagNumber);
-
-  res.json({
-    message: 'Tag verified successfully',
-    tag: {
-      tag_number: tag.tag_number,
-      child_name: tag.child_name,
-      father_name: tag.father_name,
-      mobile_number: tag.mobile_number,
-      state: tag.state,
-    },
-  });
+    const t = tag.recordset[0];
+    res.json({ message: 'Tag verified', tag: { tag_number: t.tag_number, child_name: t.child_name, father_name: t.father_name, mobile_number: t.mobile_number, state: t.state } });
+  } catch { res.status(500).json({ error: 'Verification failed' }); }
 });
 
-// Scan QR - returns tag data for display
-router.get('/:tagNumber/scan', authenticate, (req: AuthRequest, res: Response): void => {
-  const { tagNumber } = req.params;
-
-  const tag = db.prepare('SELECT * FROM children_tags WHERE tag_number = ?').get(tagNumber) as any;
-  if (!tag) {
-    res.status(404).json({ error: 'Tag not found' });
-    return;
-  }
-
-  res.json({ tag });
+// Scan QR
+router.get('/:tagNumber/scan', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const pool = getPool();
+    const result = await pool.request().input('tag', req.params.tagNumber).query('SELECT * FROM children_tags WHERE tag_number=@tag');
+    if (!result.recordset.length) return res.status(404).json({ error: 'Tag not found' });
+    res.json({ tag: result.recordset[0] });
+  } catch { res.status(500).json({ error: 'Failed' }); }
 });
 
-// Get print data for tag range
-router.get('/print-batch', authenticate, (req: AuthRequest, res: Response): void => {
-  const { from_tag = '1', to_tag = '100' } = req.query;
-
-  const tags = db.prepare(
-    'SELECT * FROM children_tags WHERE tag_number >= ? AND tag_number <= ? ORDER BY tag_number'
-  ).all(from_tag, to_tag);
-
-  const settings = db.prepare('SELECT * FROM pass_settings WHERE setting_type = ?').get('children_tag');
-
-  res.json({ tags, settings });
+// Print batch
+router.get('/print-batch', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const pool = getPool();
+    const { from_tag = '1', to_tag = '100' } = req.query;
+    const tags = await pool.request().input('from', from_tag).input('to', to_tag)
+      .query('SELECT * FROM children_tags WHERE tag_number>=@from AND tag_number<=@to ORDER BY tag_number');
+    const settings = await pool.request().query("SELECT * FROM pass_settings WHERE setting_type='children_tag'");
+    res.json({ tags: tags.recordset, settings: settings.recordset[0] });
+  } catch { res.status(500).json({ error: 'Failed' }); }
 });
 
 export default router;
