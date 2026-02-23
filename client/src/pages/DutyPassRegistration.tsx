@@ -1,7 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import api from '../api';
 import toast from 'react-hot-toast';
-import { QRCodeSVG } from 'qrcode.react';
+import { Camera } from 'lucide-react';
 
 interface Department {
   id: number;
@@ -13,24 +13,44 @@ export default function DutyPassRegistration() {
   const [phone, setPhone] = useState('');
   const [departmentId, setDepartmentId] = useState('');
   const [designation, setDesignation] = useState('');
+  const [photo, setPhoto] = useState<File | null>(null);
+  const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<any>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    // Public endpoint to load departments
     api.get('/departments').then((res) => setDepartments(res.data.departments)).catch(() => {});
   }, []);
 
+  const handlePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      setPhoto(file);
+      const reader = new FileReader();
+      reader.onload = (ev) => setPhotoPreview(ev.target?.result as string);
+      reader.readAsDataURL(file);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!photo) {
+      toast.error('Please upload a photo');
+      return;
+    }
     setLoading(true);
     try {
-      const res = await api.post('/duty-pass/register', {
-        name,
-        phone,
-        department_id: parseInt(departmentId),
-        designation,
+      const formData = new FormData();
+      formData.append('name', name);
+      formData.append('phone', phone);
+      formData.append('department_id', departmentId);
+      formData.append('designation', designation);
+      formData.append('photo', photo);
+
+      const res = await api.post('/duty-pass/register', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
       });
       setResult(res.data);
       toast.success('Registration submitted successfully!');
@@ -60,7 +80,10 @@ export default function DutyPassRegistration() {
             </div>
           )}
           <button
-            onClick={() => { setResult(null); setName(''); setPhone(''); setDepartmentId(''); setDesignation(''); }}
+            onClick={() => {
+              setResult(null); setName(''); setPhone(''); setDepartmentId('');
+              setDesignation(''); setPhoto(null); setPhotoPreview(null);
+            }}
             className="bg-blue-700 text-white px-6 py-2 rounded-lg hover:bg-blue-800"
           >
             Register Another
@@ -79,6 +102,30 @@ export default function DutyPassRegistration() {
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
+          {/* Photo Upload */}
+          <div className="flex justify-center">
+            <div
+              onClick={() => fileRef.current?.click()}
+              className="relative w-28 h-32 border-2 border-dashed border-gray-300 rounded-lg cursor-pointer hover:border-blue-400 flex items-center justify-center overflow-hidden"
+            >
+              {photoPreview ? (
+                <img src={photoPreview} alt="Preview" className="w-full h-full object-cover" />
+              ) : (
+                <div className="text-center text-gray-400">
+                  <Camera size={24} className="mx-auto mb-1" />
+                  <p className="text-xs">Upload Photo *</p>
+                </div>
+              )}
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/*"
+                onChange={handlePhotoChange}
+                className="hidden"
+              />
+            </div>
+          </div>
+
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-1">Full Name *</label>
             <input

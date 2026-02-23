@@ -1,10 +1,11 @@
 import { useState, useEffect, useRef } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, useNavigate } from 'react-router-dom';
 import api from '../api';
 import toast from 'react-hot-toast';
 
 export default function DutyPassPrint() {
   const { id } = useParams();
+  const navigate = useNavigate();
   const [data, setData] = useState<any>(null);
   const printRef = useRef<HTMLDivElement>(null);
 
@@ -19,21 +20,33 @@ export default function DutyPassPrint() {
     // Mark as printed after printing
     try {
       await api.put(`/duty-pass/${id}/print`);
+      toast.success('Pass printed successfully');
     } catch {}
+  };
+
+  const handleBackAndNext = () => {
+    // After printing, go back to list for next pass
+    navigate('/duty-pass');
   };
 
   if (!data) return <div className="text-center py-12">Loading pass data...</div>;
 
-  const { registration: reg, settings } = data;
+  const { registration: reg, photo_url, settings } = data;
 
   return (
     <div>
-      <div className="no-print mb-4 flex gap-4 items-center">
+      <div className="no-print mb-4 flex gap-4 items-center flex-wrap">
         <button
           onClick={handlePrint}
-          className="bg-blue-600 text-white px-6 py-2 rounded-lg hover:bg-blue-700"
+          className="bg-blue-600 text-white px-6 py-2 rounded-lg hover:bg-blue-700 font-medium"
         >
           Print Duty Pass (4x6)
+        </button>
+        <button
+          onClick={handleBackAndNext}
+          className="bg-green-600 text-white px-6 py-2 rounded-lg hover:bg-green-700 font-medium"
+        >
+          Back to List (Next Pass)
         </button>
         <button
           onClick={() => window.history.back()}
@@ -41,6 +54,9 @@ export default function DutyPassPrint() {
         >
           Back
         </button>
+        <p className="text-sm text-gray-500">
+          After printing, click "Back to List" to issue the next pass from the same PC.
+        </p>
       </div>
 
       {/* Printable Card - 4x6 inches */}
@@ -61,12 +77,12 @@ export default function DutyPassPrint() {
 
         {/* Body */}
         <div className="flex-1 p-4 space-y-3" style={{ color: settings?.card_text_color || '#000000' }}>
-          {/* Photo placeholder */}
+          {/* Photo from server */}
           <div className="flex justify-center">
-            {reg.photo_path ? (
-              <img src={reg.photo_path} alt="Photo" className="w-24 h-28 object-cover border-2 border-gray-300" />
+            {photo_url ? (
+              <img src={photo_url} alt="Photo" className="w-24 h-28 object-cover border-2 border-gray-300 rounded" />
             ) : (
-              <div className="w-24 h-28 bg-gray-200 border-2 border-gray-300 flex items-center justify-center text-gray-400 text-xs">
+              <div className="w-24 h-28 bg-gray-200 border-2 border-gray-300 rounded flex items-center justify-center text-gray-400 text-xs">
                 Photo
               </div>
             )}
@@ -104,10 +120,10 @@ export default function DutyPassPrint() {
           </div>
         </div>
 
-        {/* Footer */}
+        {/* Footer - white text on colored background */}
         <div className="p-3 text-center" style={{
           backgroundColor: settings?.footer_bg_color || '#1e40af',
-          color: settings?.footer_text_color || '#ffffff',
+          color: '#ffffff',
         }}>
           {settings?.signature_image_path && (
             <div className="mb-1">

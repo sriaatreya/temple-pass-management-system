@@ -1,11 +1,40 @@
 import { Router, Response } from 'express';
 import QRCode from 'qrcode';
-import { v4 as uuidv4 } from 'uuid';
+import multer from 'multer';
+import path from 'path';
+import fs from 'fs';
 import db from '../db/database';
 import { AuthRequest, authenticate, requireAdminOrAbove } from '../middleware/auth';
 
 const router = Router();
 
+/* ---- QR directory ---- */
+const qrDir = path.join(__dirname, '../../uploads/qr');
+if (!fs.existsSync(qrDir)) fs.mkdirSync(qrDir, { recursive: true });
+
+/* ---- Photo upload setup ---- */
+const photoDir = path.join(__dirname, '../../uploads/photo');
+if (!fs.existsSync(photoDir)) fs.mkdirSync(photoDir, { recursive: true });
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, photoDir),
+  filename: (_req, file, cb) => {
+    const unique = Date.now() + path.extname(file.originalname);
+    cb(null, unique);
+  },
+});
+
+const upload = multer({
+  storage,
+  fileFilter: (_req, file, cb) => {
+    const allowed = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+    const ext = path.extname(file.originalname).toLowerCase();
+    cb(null, allowed.includes(ext));
+  },
+  limits: { fileSize: 5 * 1024 * 1024 },
+});
+
+/* ---- Transaction ID ---- */
 function generateTransactionId(): string {
   const date = new Date();
   const prefix = 'DP';
@@ -14,12 +43,19 @@ function generateTransactionId(): string {
   return `${prefix}${dateStr}${random}`;
 }
 
-// Register duty pass (public endpoint for employee registration)
-router.post('/register', async (req: AuthRequest, res: Response): Promise<void> => {
+/* ==========================================================
+   REGISTER DUTY PASS (PUBLIC - with photo upload)
+========================================================== */
+router.post('/register', upload.single('photo'), async (req: AuthRequest, res: Response): Promise<void> => {
   const { name, phone, department_id, designation } = req.body;
 
   if (!name || !phone || !department_id) {
     res.status(400).json({ error: 'Name, phone, and department are required' });
+    return;
+  }
+
+  if (!req.file) {
+    res.status(400).json({ error: 'Photo is required' });
     return;
   }
 
@@ -31,25 +67,37 @@ router.post('/register', async (req: AuthRequest, res: Response): Promise<void> 
 
   const transactionId = generateTransactionId();
   const qrData = JSON.stringify({ type: 'duty_pass', txn: transactionId, name, phone });
+
+  // Save QR as file
+  const qrFile = `${transactionId}.png`;
+  const qrPath = path.join(qrDir, qrFile);
+  await QRCode.toFile(qrPath, qrData);
+
+  // Base64 for frontend
   const qrCodeDataUrl = await QRCode.toDataURL(qrData, { width: 200, margin: 1 });
+  const photoPath = req.file.filename;
 
   const result = db.prepare(`
-    INSERT INTO duty_pass_registrations (transaction_id, name, phone, department_id, designation, qr_code_data, status)
-    VALUES (?, ?, ?, ?, ?, ?, 'pending')
-  `).run(transactionId, name, phone, department_id, designation || null, qrCodeDataUrl);
+    INSERT INTO duty_pass_registrations 
+    (transaction_id, name, phone, department_id, designation, qr_code_data, photo_path, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+  `).run(transactionId, name, phone, department_id, designation || null, qrCodeDataUrl, photoPath);
 
-  // Log for WhatsApp message (placeholder - would integrate with WhatsApp API)
+  // WhatsApp placeholder
   console.log(`[WhatsApp] Send QR code to ${phone} - Transaction: ${transactionId}`);
 
   res.status(201).json({
+    success: true,
     message: 'Registration submitted successfully. You will receive a WhatsApp message with QR code and transaction ID.',
-    transaction_id: transactionId,
     id: result.lastInsertRowid,
+    transaction_id: transactionId,
     qr_code: qrCodeDataUrl,
   });
 });
 
-// List registrations (admin/super_admin)
+/* ==========================================================
+   LIST REGISTRATIONS (admin/super_admin)
+========================================================== */
 router.get('/', authenticate, requireAdminOrAbove, (req: AuthRequest, res: Response): void => {
   const { status, from_date, to_date, department_id } = req.query;
 
@@ -70,10 +118,20 @@ router.get('/', authenticate, requireAdminOrAbove, (req: AuthRequest, res: Respo
   query += ' ORDER BY dpr.created_at DESC';
 
   const registrations = db.prepare(query).all(...params);
-  res.json({ registrations });
+
+  // Add photo URL to each registration
+  const baseUrl = `${req.protocol}://${req.get('host')}`;
+  const enriched = (registrations as any[]).map((r: any) => ({
+    ...r,
+    photo_url: r.photo_path ? `${baseUrl}/uploads/photo/${r.photo_path}` : null,
+  }));
+
+  res.json({ registrations: enriched });
 });
 
-// Get single registration
+/* ==========================================================
+   GET SINGLE REGISTRATION (with photo URL)
+========================================================== */
 router.get('/:id', authenticate, (req: AuthRequest, res: Response): void => {
   const { id } = req.params;
   const reg = db.prepare(`
@@ -82,17 +140,24 @@ router.get('/:id', authenticate, (req: AuthRequest, res: Response): void => {
     LEFT JOIN departments d ON dpr.department_id = d.id
     LEFT JOIN duty_points dp ON dpr.duty_point_id = dp.id
     WHERE dpr.id = ?
-  `).get(id);
+  `).get(id) as any;
 
   if (!reg) {
     res.status(404).json({ error: 'Registration not found' });
     return;
   }
 
-  res.json({ registration: reg });
+  const baseUrl = `${req.protocol}://${req.get('host')}`;
+  res.json({
+    registration: reg,
+    photo_url: reg.photo_path ? `${baseUrl}/uploads/photo/${reg.photo_path}` : null,
+  });
 });
 
-// Assign duty point (admin/super_admin)
+/* ==========================================================
+   ASSIGN DUTY POINT (admin/super_admin)
+   Workflow: pending -> approved (duty point assigned)
+========================================================== */
 router.put('/:id/assign', authenticate, requireAdminOrAbove, async (req: AuthRequest, res: Response): Promise<void> => {
   const { id } = req.params;
   const { duty_point_id } = req.body;
@@ -124,6 +189,11 @@ router.put('/:id/assign', authenticate, requireAdminOrAbove, async (req: AuthReq
   });
   const qrCodeDataUrl = await QRCode.toDataURL(qrData, { width: 200, margin: 1 });
 
+  // Save updated QR file
+  const qrFile = `${reg.transaction_id}.png`;
+  const qrPath = path.join(qrDir, qrFile);
+  await QRCode.toFile(qrPath, qrData);
+
   db.prepare(`
     UPDATE duty_pass_registrations 
     SET duty_point_id = ?, qr_code_data = ?, status = 'approved', approved_by = ?, updated_at = CURRENT_TIMESTAMP
@@ -136,18 +206,33 @@ router.put('/:id/assign', authenticate, requireAdminOrAbove, async (req: AuthReq
   });
 });
 
-// Mark as issued
+/* ==========================================================
+   ISSUE PASS (admin/super_admin)
+   Workflow: approved -> issued (WhatsApp notification sent)
+========================================================== */
 router.put('/:id/issue', authenticate, requireAdminOrAbove, (req: AuthRequest, res: Response): void => {
   const { id } = req.params;
+
+  const reg = db.prepare('SELECT phone, transaction_id FROM duty_pass_registrations WHERE id = ?').get(id) as any;
+
   db.prepare(`
     UPDATE duty_pass_registrations 
     SET status = 'issued', issued_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
   `).run(id);
-  res.json({ message: 'Pass marked as issued' });
+
+  if (reg) {
+    console.log(`[WhatsApp] Send to ${reg.phone} - Pass Issued ${reg.transaction_id}`);
+    // integrate WhatsApp API here
+  }
+
+  res.json({ message: 'Pass issued. User can now print the pass.' });
 });
 
-// Mark as printed
+/* ==========================================================
+   MARK AS PRINTED (user prints the pass)
+   Workflow: issued -> printed
+========================================================== */
 router.put('/:id/print', authenticate, (req: AuthRequest, res: Response): void => {
   const { id } = req.params;
   db.prepare(`
@@ -158,7 +243,9 @@ router.put('/:id/print', authenticate, (req: AuthRequest, res: Response): void =
   res.json({ message: 'Pass marked as printed' });
 });
 
-// Get pass for printing (card format data)
+/* ==========================================================
+   PRINT DATA (with photo URL for card rendering)
+========================================================== */
 router.get('/:id/print-data', authenticate, (req: AuthRequest, res: Response): void => {
   const { id } = req.params;
   const reg = db.prepare(`
@@ -175,9 +262,11 @@ router.get('/:id/print-data', authenticate, (req: AuthRequest, res: Response): v
   }
 
   const settings = db.prepare('SELECT * FROM pass_settings WHERE setting_type = ?').get('duty_pass');
+  const baseUrl = `${req.protocol}://${req.get('host')}`;
 
   res.json({
     registration: reg,
+    photo_url: reg.photo_path ? `${baseUrl}/uploads/photo/${reg.photo_path}` : null,
     settings,
     print_format: {
       width: '4in',
